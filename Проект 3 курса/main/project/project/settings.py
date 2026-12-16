@@ -93,8 +93,7 @@ DATABASES = {
     'default': env.db(),
 }
 
-# Аутентификация (если нужно)
-# AUTH_USER_MODEL = ...
+LOGIN_URL = 'moderator:login'
 
 # Пароли – можно оставить стандартные или усилить
 AUTH_PASSWORD_VALIDATORS = [
