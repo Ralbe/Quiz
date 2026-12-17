@@ -106,6 +106,14 @@ class GameSession(models.Model):
         verbose_name = 'Игровая сессия'
         verbose_name_plural = 'Игровые сессии'
 
+    def finish(self):
+        if self.current_game_question_id:
+            self.current_game_question.record_missing_answers()
+        self.current_game_question = None
+        self.status = 'finished'
+        self.end_time = timezone.now()
+        self.save(update_fields=['current_game_question', 'status', 'end_time'])
+
     def __str__(self):
         return self.name or f'Сессия #{self.id}'
 
@@ -123,6 +131,14 @@ class GameQuestion(models.Model):
         verbose_name_plural = 'Вопросы в игре'
         unique_together = ('game_session', 'order')  # один порядковый номер в сессии
         ordering = ['order']
+
+    def record_missing_answers(self):
+        for team_session in self.game_session.teams.all():
+            Answer.objects.get_or_create(
+                team_session=team_session,
+                game_question=self,
+                defaults={'elapsed_time': self.question.time_limit, 'is_correct': False},
+            )
 
     def __str__(self):
         return f'{self.game_session} - Вопрос #{self.order}'

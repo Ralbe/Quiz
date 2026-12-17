@@ -350,6 +350,10 @@ class RemoveQuestionFromSessionView(ModeratorRequiredMixin, View):
 
 
 # Представление для запуска игры (переход в активный режим)
+def refresh_game_clients(session):
+    async_to_sync(get_channel_layer().group_send)(f'game_{session.pk}', {'type': 'refresh_state'})
+
+
 class StartGameSessionView(ModeratorRequiredMixin, View):
     def post(self, request, pk):
         session = get_object_or_404(GameSession, pk=pk)
@@ -362,6 +366,7 @@ class StartGameSessionView(ModeratorRequiredMixin, View):
         session.status = 'active'
         session.start_time = timezone.now()
         session.save()
+        refresh_game_clients(session)
         return redirect('quiz:moderator_game', pk=pk)
 
 class EndGameSessionView(ModeratorRequiredMixin, View):
@@ -370,11 +375,9 @@ class EndGameSessionView(ModeratorRequiredMixin, View):
         if session.status != 'active':
             messages.error(request, "Игра не активна.")
             return redirect_back_or_session(request, pk)
-        session.status = 'finished'
-        session.end_time = timezone.now()
-        session.save()
+        session.finish()
+        refresh_game_clients(session)
         messages.success(request, "Игра завершена.")
-        # Здесь можно отправить сигнал через WebSocket всем командам о завершении
         return redirect_back_or_session(request, pk)
 
 class StartQuestionView(ModeratorRequiredMixin, View):
@@ -433,25 +436,10 @@ class EndQuestionEarlyView(ModeratorRequiredMixin, View):
             messages.error(request, "Нет активного вопроса.")
             return redirect_back_or_session(request, pk)
 
-        current_gq = session.current_game_question
-
-        # Можно просто снять флаг current_game_question, но вопрос останется начатым.
-        # Лучше ничего не менять в БД, а просто отправить команду на клиенты о завершении вопроса.
-        channel_layer = get_channel_layer()
-        async_to_sync(channel_layer.group_send)(
-            f'game_{session.id}',
-            {
-                'type': 'game_message',
-                'message': {
-                    'type': 'question_ended',
-                    'game_question_id': current_gq.id
-                }
-            }
-        )
-
-        # Очищаем текущий вопрос в сессии
+        session.current_game_question.record_missing_answers()
         session.current_game_question = None
-        session.save()
+        session.save(update_fields=['current_game_question'])
+        refresh_game_clients(session)
 
         messages.success(request, "Приём ответов остановлен.")
         return redirect_back_or_session(request, pk)

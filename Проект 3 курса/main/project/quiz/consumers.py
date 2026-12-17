@@ -173,7 +173,7 @@ class GameConsumer(AsyncWebsocketConsumer):
             time_passed = (timezone.now() - cq.start_time).total_seconds()
             if time_passed > cq.question.time_limit:
                 # Добавляем штрафные ответы
-                self._add_missing_answers_sync(cq.id)
+                cq.record_missing_answers()
                 # Сбрасываем текущий вопрос
                 session.current_game_question = None
                 session.save()
@@ -199,32 +199,15 @@ class GameConsumer(AsyncWebsocketConsumer):
         gq_id = cq.id
 
         # Всегда добавляем штрафные ответы для неответивших команд
-        self._add_missing_answers_sync(gq_id)
+        cq.record_missing_answers()
 
         session.current_game_question = None
         session.save()
 
         return {"ok": True, "game_question_id": gq_id}
 
-    def _add_missing_answers_sync(self, game_question_id):
-        """Синхронный вызов для добавления отсутствующих ответов (штрафное время = time_limit вопроса)"""
-        from quiz.models import Answer, GameQuestion
-
-        try:
-            game_question = GameQuestion.objects.select_related("game_session", "question").get(id=game_question_id)
-        except GameQuestion.DoesNotExist:
-            return
-
-        session = game_question.game_session
-        for team_session in session.teams.all():
-            if not Answer.objects.filter(team_session=team_session, game_question=game_question).exists():
-                Answer.objects.create(
-                    team_session=team_session,
-                    game_question=game_question,
-                    choice=None,
-                    elapsed_time=game_question.question.time_limit,
-                    is_correct=False,
-                )
+    async def refresh_state(self, event):
+        await self.send_current_state()
 
     # ------------------------------------------------------------------
     # Основные игровые методы
@@ -568,14 +551,7 @@ class GameConsumer(AsyncWebsocketConsumer):
         if session.status != "active":
             return {"ok": False, "error": "Игра не активна."}
 
-        # Если есть активный вопрос, добавляем штрафные ответы и сбрасываем его
-        if session.current_game_question:
-            self._add_missing_answers_sync(session.current_game_question.id)
-            session.current_game_question = None
-
-        session.status = "finished"
-        session.end_time = timezone.now()
-        session.save()
+        session.finish()
 
         scores = []
         for team_session in session.teams.select_related("team"):

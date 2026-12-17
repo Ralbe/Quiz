@@ -44,11 +44,6 @@ class QuestionAdmin(admin.ModelAdmin):
 
     @admin.display(description="")
     def thumb(self, obj):
-        if obj.image:
-            return format_html(
-                '<img src="{}" alt="" class="quiz-admin-thumb" />',
-                obj.image.url,
-            )
         first = obj.gallery_images.first()
         if first and first.image:
             return format_html(
