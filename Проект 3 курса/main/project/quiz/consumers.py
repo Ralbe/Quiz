@@ -12,7 +12,8 @@ class GameConsumer(AsyncWebsocketConsumer):
         self.room_group_name = f"game_{self.session_id}"
 
         if not await self.session_exists(self.session_id):
-            await self.close()
+            await self.accept()
+            await self.close(code=4404)
             return
 
         await self.channel_layer.group_add(self.room_group_name, self.channel_name)
@@ -23,13 +24,20 @@ class GameConsumer(AsyncWebsocketConsumer):
     async def disconnect(self, close_code):
         await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
 
-    async def receive(self, text_data):
+    async def receive(self, text_data=None, bytes_data=None):
+        if text_data is None:
+            return
         try:
             data = json.loads(text_data)
         except json.JSONDecodeError:
             return
 
+        if not isinstance(data, dict) or not isinstance(data.get("action"), str):
+            return
         action = data.get("action")
+        if action == "ping":
+            await self.send(text_data=json.dumps({"type": "pong"}))
+            return
         user = self.scope["user"]
 
         moderator_actions = {
@@ -50,11 +58,16 @@ class GameConsumer(AsyncWebsocketConsumer):
             await self.send_current_state()
 
     async def send_current_state(self):
-        state = await self.get_current_state()
+        state = await self.get_current_state(include_team_answer=True)
+        if state is None:
+            await self.close(code=4404)
+            return
         await self.send(text_data=json.dumps({"type": "state", **state}))
 
     async def broadcast_room_state(self):
         state = await self.get_current_state()
+        if state is None:
+            return
         await self.channel_layer.group_send(
             self.room_group_name,
             {
@@ -286,7 +299,8 @@ class GameConsumer(AsyncWebsocketConsumer):
         except GameQuestion.DoesNotExist:
             return False, None
 
-        if game_question.game_session.status != "active":
+        session = game_question.game_session
+        if session.status != "active" or session.current_game_question_id != game_question.id or game_question.answer_shown:
             return False, None
         if not game_question.start_time:
             return False, None
@@ -351,15 +365,18 @@ class GameConsumer(AsyncWebsocketConsumer):
         return scores
 
     @database_sync_to_async
-    def get_current_state(self):
+    def get_current_state(self, include_team_answer=False):
         from django.db.models import Sum
-        from quiz.models import Choice, GameSession
+        from quiz.models import Answer, GameSession
 
         session = (
             GameSession.objects.select_related("current_game_question", "current_game_question__question")
             .prefetch_related("current_game_question__question__choices")
-            .get(id=self.session_id)
+            .filter(id=self.session_id)
+            .first()
         )
+        if session is None:
+            return None
 
         scores = []
         for team_session in session.teams.select_related("team"):
@@ -378,59 +395,63 @@ class GameConsumer(AsyncWebsocketConsumer):
 
         scores.sort(key=lambda x: (-x["correct"], x["total_time"]))
 
-        if session.status == "prep":
-            game_stage = "prep"
-        elif session.status == "finished":
-            game_stage = "finished"
-        elif session.status == "active":
-            cq = session.current_game_question
-            if cq and cq.start_time:
-                time_passed = (timezone.now() - cq.start_time).total_seconds()
-                limit = cq.question.time_limit
-                if time_passed <= limit:
-                    game_stage = "active_question"
-                else:
-                    game_stage = "active_question_time_up"
-            else:
-                game_stage = "active_idle"
-        else:
-            game_stage = "unknown"
-
+        game_stage = session.status
+        started_questions = session.game_questions.filter(start_time__isnull=False)
+        question_number = started_questions.count()
+        total_questions = session.game_questions.count()
         question_data = None
-        cq = session.current_game_question
+        cq = None
+        if session.status == "active":
+            game_stage = "active_idle"
+            cq = session.current_game_question or started_questions.select_related("question").order_by("-start_time", "-pk").first()
         if cq and cq.start_time:
             time_passed = (timezone.now() - cq.start_time).total_seconds()
             limit = cq.question.time_limit
-            choices = [{"id": c.id, "text": c.text} for c in Choice.objects.filter(question=cq.question).order_by("id")]
+            timed_out = time_passed >= limit
+            closed = session.current_game_question_id != cq.id
+            if not closed:
+                game_stage = "active_question_time_up" if timed_out else "active_question"
+            choices = list(cq.question.choices.all())
+            correct_choice = next((c for c in choices if c.is_correct), None) if cq.answer_shown else None
+            image_urls = question_image_urls_for_scope(self.scope, cq.question)
 
             question_data = {
                 "game_question_id": cq.id,
-                "question_number": session.game_questions.filter(start_time__isnull=False).count(),
-                "total_questions": session.game_questions.count(),
+                "question_number": question_number,
+                "total_questions": total_questions,
                 "question_text": cq.question.text,
-                "image_urls": question_image_urls_for_scope(self.scope, cq.question),
-                "image_url": question_image_urls_for_scope(self.scope, cq.question)[0] if question_image_urls_for_scope(self.scope, cq.question) else None,
-                "choices": choices,
+                "image_urls": image_urls,
+                "image_url": image_urls[0] if image_urls else None,
+                "choices": [{"id": choice.id, "text": choice.text} for choice in choices],
                 "time_limit": limit,
                 "remaining_time": max(0, limit - time_passed),
                 "start_time": cq.start_time.isoformat(),
-                "timed_out": time_passed > limit,
+                "timed_out": timed_out,
+                "closed": closed,
                 "answer_shown": cq.answer_shown,
-                "correct_choice_id": (cq.question.choices.filter(is_correct=True).values_list("id", flat=True).first() if cq.answer_shown else None),
-                "correct_text": (cq.question.choices.filter(is_correct=True).values_list("text", flat=True).first() if cq.answer_shown else None),
+                "correct_choice_id": correct_choice.id if correct_choice else None,
+                "correct_text": correct_choice.text if correct_choice else None,
                 "explanation": cq.question.explanation if cq.answer_shown else "",
             }
 
-        return {
+        state = {
             "session_status": session.status,
             "game_stage": game_stage,
             "scores": scores,
-            "question_number": session.game_questions.filter(start_time__isnull=False).count(),
-            "total_questions": session.game_questions.count(),
+            "question_number": question_number,
+            "total_questions": total_questions,
             "remaining_questions": session.game_questions.filter(start_time__isnull=True).count(),
             "current_question": question_data,
             "correct_answer_shown": bool(cq and cq.answer_shown),
         }
+        if include_team_answer:
+            team_id = self.scope["session"].get("team_id")
+            state["answer_submitted"] = bool(cq and team_id and Answer.objects.filter(
+                game_question=cq,
+                team_session__team_id=team_id,
+                choice__isnull=False,
+            ).exists())
+        return state
 
     # ------------------------------------------------------------------
     # Методы для модератора (логика работы с БД)

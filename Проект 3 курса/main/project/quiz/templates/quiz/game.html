@@ -326,6 +326,7 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
 #questionImageWrap .question-image{height:clamp(170px,19vw,290px);max-height:none;background:#f1f0f3;object-fit:contain}
 @media(max-width:600px){#questionImageWrap[data-count="3"]{gap:6px}#questionImageWrap[data-count="3"] .question-image{height:145px}}
 .question-progress{display:inline-flex;align-items:center;margin:0 0 18px;padding:8px 14px;border-radius:999px;background:#efe7f8;color:#5b3d91;font-weight:700;font-size:15px}
+.connection-status{margin:0 0 16px;padding:10px 16px;border-radius:10px;background:#fff4db;color:#65471e}
 </style></head>
 <body class="{{ session.category }}">
 <div class="banner"><span aria-hidden="true">{% if session.category == 'pdd' %}◈{% else %}⚙{% endif %}</span> {{ session.get_category_display }} <small>{{ session.name|default:"" }}</small></div>
@@ -347,6 +348,7 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
         {% endif %}
     </div>
 
+    <p id="connectionStatus" class="connection-status" role="status">Подключение к игре…</p>
     <div class="main-panel">
         <div class="question-panel" id="questionPanel">
             <div class="question-progress" id="questionProgress" aria-live="polite">Вопросов: …</div>
@@ -428,13 +430,14 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
         const sessionId = "{{ session.id|default:'' }}";
 
         const isModerator = ("{{ is_moderator|yesno:'yes,no' }}" === "yes");
-        const initialSessionStatus = "{{ session.status }}";
+        let sessionStatus = "{{ session.status }}";
+        let connectionReady = false;
+        let gameSocket = null;
 
         // --- Состояния для модератора ---
         let hasActiveQuestion = false;
         let questionEnded = false;       // приём ответов остановлен (досрочно или по таймауту)
         let correctAnswerShown = false;  // был ли показан правильный ответ для текущего вопроса
-        let gameActive = false;           // статус сессии active
         let questionsCount = 0;           // количество показанных вопросов (для определения первого)
         let remainingQuestions = 0;
         let autoShowAfterTimeout = false; // флаг для автоматического показа ответа после таймаута
@@ -449,9 +452,11 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
             const startGameBtn = document.getElementById('startGameBtn');
 
             if (startGameBtn) {
-                startGameBtn.style.display = (initialSessionStatus === 'prep') ? 'block' : 'none';
+                startGameBtn.style.display = sessionStatus === 'prep' ? 'block' : 'none';
+                startGameBtn.disabled = !connectionReady;
             }
 
+            const gameActive = connectionReady && sessionStatus === 'active';
             const canStart = gameActive && !hasActiveQuestion && (questionsCount === 0 || (questionEnded && correctAnswerShown));
             startQuestionBtn.disabled = !canStart;
             startQuestionBtn.textContent = remainingQuestions === 0 && questionsCount > 0
@@ -464,11 +469,11 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
         }
 
         function sendModeratorAction(actionName) {
-            if (!window.gameSocket || window.gameSocket.readyState !== WebSocket.OPEN) {
+            if (!connectionReady || gameSocket?.readyState !== WebSocket.OPEN) {
                 showMessage('Нет соединения с сервером', true);
                 return;
             }
-            window.gameSocket.send(JSON.stringify({ action: actionName }));
+            gameSocket.send(JSON.stringify({ action: actionName }));
         }
 
         if (isModerator) {
@@ -495,18 +500,14 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
             el.textContent = 'Стадия: ' + stageLabel;
         }
 
-        // Глобальный объект для WebSocket
-        window.gameSocket = null;
-
         // Переменные состояния игры
         let currentGameQuestionId = null;
         let timeLimit = 0;
         let startTime = null;
         let timerInterval = null;
         let answerSubmitted = false;
+        let answerPending = false;
         let localQuestionEnded = false;
-        let correctChoiceId = null;
-        let hasSeenQuestionThisSession = false;
 
         function collectImageUrls(qData) {
             if (qData.image_urls && qData.image_urls.length) return qData.image_urls;
@@ -557,9 +558,10 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
             if (msgDiv) msgDiv.classList.add('hidden');
         }
 
-        function disableChoiceButtons() {
+        function updateChoiceButtons() {
+            const disabled = !teamId || !connectionReady || answerPending || answerSubmitted || localQuestionEnded;
             document.querySelectorAll('.choice-btn').forEach(btn => {
-                btn.disabled = true;
+                btn.disabled = disabled;
             });
         }
 
@@ -568,11 +570,11 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
                 showMessage('Модератор не отправляет ответы.', true);
                 return;
             }
-            if (!window.gameSocket || window.gameSocket.readyState !== WebSocket.OPEN) {
+            if (!connectionReady || gameSocket?.readyState !== WebSocket.OPEN) {
                 showMessage("Нет соединения с сервером", true);
                 return;
             }
-            if (answerSubmitted || localQuestionEnded) {
+            if (answerPending || answerSubmitted || localQuestionEnded) {
                 showMessage('Вы уже ответили на этот вопрос', false);
                 return;
             }
@@ -581,19 +583,20 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
                 return;
             }
             const elapsed = (new Date() - startTime) / 1000;
-            window.gameSocket.send(JSON.stringify({
+            gameSocket.send(JSON.stringify({
                 action: 'answer',
                 team_id: teamId,
                 game_question_id: currentGameQuestionId,
                 choice_id: choiceId,
                 elapsed: elapsed
             }));
-            disableChoiceButtons();
+            answerPending = true;
+            updateChoiceButtons();
             showMessage('Ответ отправлен...', false);
         }
 
         function handleNewQuestion(qData) {
-            hasSeenQuestionThisSession = true;
+            if (currentGameQuestionId === qData.game_question_id) return;
             questionsCount = qData.question_number || questionsCount + 1;
             if (qData.question_number !== undefined) {
                 document.getElementById('questionProgress').textContent =
@@ -608,6 +611,9 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
             applyQuestionImages(qData);
             timeLimit = qData.time_limit;
             startTime = new Date(qData.start_time);
+            const timer = document.getElementById('timer');
+            timer.textContent = '00:00';
+            timer.classList.remove('warning', 'expired');
 
             const choicesDiv = document.getElementById('choicesContainer');
             choicesDiv.innerHTML = '';
@@ -627,12 +633,14 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
             });
 
             answerSubmitted = false;
+            answerPending = false;
             localQuestionEnded = false;
-            correctChoiceId = null;
             hideMessage();
+            updateChoiceButtons();
             startTimer();
 
             if (isModerator) {
+                sessionStatus = 'active';
                 hasActiveQuestion = true;
                 questionEnded = false;
                 correctAnswerShown = false;
@@ -669,25 +677,30 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
                 clearInterval(timerInterval);
                 if (!answerSubmitted && !localQuestionEnded) {
                     showMessage('Время вышло!', false);
-                    // Если модератор, отправляем завершение вопроса на сервер
-                    if (isModerator && !questionEnded && !autoShowAfterTimeout) {
-                        autoShowAfterTimeout = true;
-                        sendModeratorAction('moderator_end_question');
-                    }
+                }
+                localQuestionEnded = true;
+                updateChoiceButtons();
+                if (isModerator && connectionReady && !questionEnded && !autoShowAfterTimeout) {
+                    autoShowAfterTimeout = true;
+                    sendModeratorAction('moderator_end_question');
                 }
             } else {
                 timerEl.classList.remove('expired');
             }
         }
 
-        function handleAnswerResult(data) {
+        function handleAnswerResult() {
+            answerPending = false;
             answerSubmitted = true;
-            // уведомление не показываем, чтобы не мешать
+            updateChoiceButtons();
+            if (!localQuestionEnded) showMessage('Ответ принят');
         }
 
         function handleQuestionEnded(data) {
+            if (data.game_question_id !== currentGameQuestionId) return;
             localQuestionEnded = true;
-            disableChoiceButtons();
+            clearInterval(timerInterval);
+            updateChoiceButtons();
             if (!answerSubmitted) {
                 showMessage('Приём ответов завершён', false);
             }
@@ -698,15 +711,19 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
                 updateModeratorStage({ session_status: 'active' });
                 // Если время истекло и мы автоматически отправили end_question, то теперь покажем ответ
                 if (autoShowAfterTimeout && !correctAnswerShown) {
+                    autoShowAfterTimeout = false;
                     sendModeratorAction('moderator_show_correct_answer');
                 }
             }
         }
 
         function showCorrectAnswer(data) {
-            correctChoiceId = data.correct_choice_id;
+            if (data.game_question_id !== currentGameQuestionId) return;
+            localQuestionEnded = true;
+            clearInterval(timerInterval);
+            updateChoiceButtons();
             document.querySelectorAll('.choice-btn').forEach(btn => {
-                if (btn.dataset.choiceId == correctChoiceId) {
+                if (btn.dataset.choiceId == data.correct_choice_id) {
                     btn.classList.add('correct');
                 }
             });
@@ -714,13 +731,15 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
                 (data.explanation ? '\n\nОбъяснение\n' + data.explanation : ''), false);
             if (isModerator) {
                 correctAnswerShown = true;
+                questionEnded = true;
+                hasActiveQuestion = false;
                 updateModeratorButtons();
                 updateModeratorStage({ session_status: 'active' });
             }
         }
 
         function handleGameEnded(data) {
-            hasSeenQuestionThisSession = false;
+            sessionStatus = 'finished';
             if (timerInterval) clearInterval(timerInterval);
             document.getElementById('waitingScreen').classList.remove('hidden');
             document.getElementById('questionScreen').classList.add('hidden');
@@ -755,9 +774,9 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
             document.getElementById('waitingScreen').innerHTML = html;
 
             if (isModerator) {
-                gameActive = false;
                 hasActiveQuestion = false;
                 updateModeratorButtons();
+                updateModeratorStage({ session_status: sessionStatus });
             }
         }
 
@@ -787,6 +806,7 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
         }
 
         function updateState(state) {
+            sessionStatus = state.session_status;
             updateScores(state.scores || []);
             if (state.total_questions !== undefined) {
                 questionsCount = state.question_number;
@@ -795,134 +815,170 @@ body,body.pdd{background:linear-gradient(130deg,#6579e8,#7555a3) fixed;color:#29
                     ? 'Вопрос ' + state.question_number + ' из ' + state.total_questions
                     : 'Вопросов: ' + state.total_questions;
             }
-            if (isModerator) {
-                gameActive = (state.session_status === 'active');
-                if (state.current_question) {
-                    hasActiveQuestion = !state.current_question.answer_shown && !state.current_question.timed_out;
-                    if (state.question_ended !== undefined) questionEnded = state.question_ended;
-                    if (state.correct_answer_shown !== undefined) correctAnswerShown = state.correct_answer_shown;
-                    if (state.current_question.answer_shown) questionEnded = true;
-                } else if (state.session_status === 'active') {
-                    hasActiveQuestion = false;
-                }
-                updateModeratorButtons();
-                updateModeratorStage(state);
-            }
-
-            if (state.session_status === 'finished') {
+            if (sessionStatus === 'finished') {
                 handleGameEnded({ final_scores: state.scores });
                 return;
             }
-            if (state.current_question) {
-                handleNewQuestion(state.current_question);
-                if (state.current_question.answer_shown) {
-                    showCorrectAnswer(state.current_question);
-                    document.querySelectorAll('.choice-btn').forEach(btn => btn.disabled = true);
-                    if (isModerator) {
-                        hasActiveQuestion = false;
-                        questionEnded = true;
-                        updateModeratorButtons();
-                    }
-                }
-                if (state.current_question.timed_out && timerInterval) {
-                    clearInterval(timerInterval);
-                    document.getElementById('timer').classList.add('expired');
-                }
-                return;
-            }
-            if (state.session_status === 'prep') {
+
+            const question = state.current_question;
+            if (!question) {
+                currentGameQuestionId = null;
+                hasActiveQuestion = false;
+                questionEnded = false;
+                correctAnswerShown = false;
+                clearInterval(timerInterval);
                 document.getElementById('waitingScreen').classList.remove('hidden');
                 document.getElementById('questionScreen').classList.add('hidden');
+            } else {
+                handleNewQuestion(question);
+                correctAnswerShown = question.answer_shown;
+                questionEnded = question.closed || correctAnswerShown;
+                hasActiveQuestion = !questionEnded && !question.timed_out;
+                if (typeof state.answer_submitted === 'boolean') {
+                    answerPending = false;
+                    answerSubmitted = state.answer_submitted;
+                }
+
+                if (correctAnswerShown) {
+                    showCorrectAnswer(question);
+                } else if (questionEnded) {
+                    handleQuestionEnded(question);
+                } else {
+                    localQuestionEnded = question.timed_out;
+                    startTime = Date.now() - (timeLimit - question.remaining_time) * 1000;
+                    if (question.timed_out && !answerSubmitted) showMessage('Время вышло!');
+                    if (answerSubmitted) showMessage('Ответ принят');
+                    startTimer();
+                    updateTimer();
+                }
+                updateChoiceButtons();
+            }
+            updateModeratorButtons();
+            updateModeratorStage(state);
+        }
+
+        function handleGameMessage(data) {
+            switch (data.type) {
+                case 'state':
+                    updateState(data);
+                    break;
+                case 'new_question':
+                    handleNewQuestion(data);
+                    break;
+                case 'scores':
+                    updateScores(data.scores);
+                    break;
+                case 'answer_result':
+                    handleAnswerResult();
+                    break;
+                case 'question_ended':
+                    handleQuestionEnded(data);
+                    break;
+                case 'show_correct_answer':
+                    showCorrectAnswer(data);
+                    break;
+                case 'game_ended':
+                    handleGameEnded(data);
+                    break;
+                case 'moderator_error':
+                    showMessage(data.message || 'Действие недоступно', true);
+                    break;
+                case 'error':
+                    answerPending = false;
+                    updateChoiceButtons();
+                    showMessage(data.message || 'Ошибка', true);
+                    break;
+            }
+        }
+
+        const responseTimeout = 10000;
+        const heartbeatDelay = 15000;
+        const connectionStatus = document.getElementById('connectionStatus');
+        let reconnectDelay = 1000;
+        let reconnectTimer;
+        let responseTimer;
+        let heartbeatTimer;
+        let sessionUnavailable = false;
+
+        function showConnectionStatus(message) {
+            connectionStatus.textContent = message;
+            connectionStatus.classList.toggle('hidden', !message);
+        }
+
+        function reconnectGame(socket, closeCode) {
+            if (gameSocket !== socket) return;
+            gameSocket = null;
+            clearTimeout(responseTimer);
+            clearInterval(heartbeatTimer);
+            socket?.close();
+            connectionReady = false;
+            autoShowAfterTimeout = false;
+            if (answerPending) hideMessage();
+            answerPending = false;
+            updateChoiceButtons();
+            updateModeratorButtons();
+
+            if (closeCode === 4404) {
+                sessionUnavailable = true;
+                showConnectionStatus('Игровая сессия недоступна.');
                 return;
             }
-            if (state.session_status === 'active') {
-                document.getElementById('waitingScreen').classList.add('hidden');
-                if (hasSeenQuestionThisSession) {
-                    document.getElementById('questionScreen').classList.remove('hidden');
-                    if (timerInterval) clearInterval(timerInterval);
-                    const tEl = document.getElementById('timer');
-                    if (tEl) tEl.classList.add('expired');
-                } else {
-                    document.getElementById('waitingScreen').classList.remove('hidden');
-                    document.getElementById('questionScreen').classList.add('hidden');
-                }
+            if (!navigator.onLine) {
+                showConnectionStatus('Нет подключения к сети. Игра продолжится после восстановления связи.');
+                return;
             }
+            showConnectionStatus('Связь потеряна. Переподключаемся…');
+            reconnectTimer = setTimeout(connectGame, reconnectDelay + Math.random() * 300);
+            reconnectDelay = Math.min(reconnectDelay * 2, 10000);
         }
 
-        // Инициализация WebSocket
-        if (sessionId) {
+        function connectGame() {
+            clearTimeout(reconnectTimer);
+            if (gameSocket || sessionUnavailable || !navigator.onLine) return;
             const wsScheme = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-            const wsUrl = wsScheme + window.location.host + '/ws/game/' + sessionId + '/';
-            window.gameSocket = new WebSocket(wsUrl);
+            const socket = new WebSocket(`${wsScheme}${window.location.host}/ws/game/${sessionId}/`);
+            gameSocket = socket;
+            responseTimer = setTimeout(() => reconnectGame(socket), responseTimeout);
 
-            window.gameSocket.onopen = function(e) {
-                console.log("WebSocket соединение установлено");
-                window.gameSocket.send(JSON.stringify({ action: 'request_state' }));
-            };
-
-            window.gameSocket.onmessage = function(e) {
-                const data = JSON.parse(e.data);
-                console.log("Получено сообщение:", data);
-                switch (data.type) {
-                    case 'state':
-                        updateState(data);
-                        break;
-                    case 'new_question':
-                        handleNewQuestion(data);
-                        break;
-                    case 'scores':
-                        updateScores(data.scores);
-                        break;
-                    case 'answer_result':
-                        handleAnswerResult(data);
-                        break;
-                    case 'question_ended':
-                        handleQuestionEnded(data);
-                        break;
-                    case 'show_correct_answer':
-                        showCorrectAnswer(data);
-                        break;
-                    case 'game_ended':
-                        handleGameEnded(data);
-                        break;
-                    case 'moderator_error':
-                        showMessage(data.message || 'Действие недоступно', true);
-                        break;
-                    case 'error':
-                        if (teamId || isModerator) {
-                            showMessage(data.message || 'Ошибка', true);
-                        } else {
-                            alert('Ошибка: ' + data.message);
-                        }
-                        break;
-                    default:
-                        console.log('Неизвестный тип сообщения:', data.type);
+            socket.onclose = (event) => reconnectGame(socket, event.code);
+            socket.onmessage = (event) => {
+                if (gameSocket !== socket) return;
+                const data = JSON.parse(event.data);
+                if (data.type === 'pong') {
+                    if (connectionReady) clearTimeout(responseTimer);
+                    return;
                 }
+                if (!connectionReady) {
+                    if (data.type !== 'state') return;
+                    clearTimeout(responseTimer);
+                    reconnectDelay = 1000;
+                    connectionReady = true;
+                    showConnectionStatus('');
+                    heartbeatTimer = setInterval(() => {
+                        if (socket.readyState !== WebSocket.OPEN) {
+                            reconnectGame(socket);
+                            return;
+                        }
+                        socket.send(JSON.stringify({ action: 'ping' }));
+                        responseTimer = setTimeout(() => reconnectGame(socket), responseTimeout);
+                    }, heartbeatDelay);
+                }
+                handleGameMessage(data);
             };
+        }
 
-            window.gameSocket.onclose = function(e) {
-                console.log("WebSocket соединение закрыто");
-                showMessage("Соединение с сервером потеряно. Перезагрузите страницу.", true);
-            };
-
-            window.gameSocket.onerror = function(e) {
-                console.error("WebSocket ошибка:", e);
-                showMessage("Ошибка соединения с сервером", true);
-            };
+        if (sessionId) {
+            window.addEventListener('online', connectGame);
+            window.addEventListener('offline', () => {
+                clearTimeout(reconnectTimer);
+                if (!sessionUnavailable) reconnectGame(gameSocket);
+            });
+            if (navigator.onLine) connectGame();
+            else reconnectGame(null);
         } else {
-            console.error("Session ID не определён");
-            showMessage("Нет активной игровой сессии", true);
+            showConnectionStatus('Нет активной игровой сессии.');
         }
-
-        // Инициализация статуса для модератора
-        if (isModerator) {
-            gameActive = (initialSessionStatus === 'active');
-            hasActiveQuestion = false;
-            questionEnded = false;
-            correctAnswerShown = false;
-            questionsCount = 0;
-            updateModeratorButtons();
-        }
+        updateModeratorButtons();
     </script>
 </body>
 </html>
